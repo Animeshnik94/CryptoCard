@@ -1,0 +1,55 @@
+name: cryptocard
+description: Crypto-backed debit card. Hold USDC/USDT, spend in EUR.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # State management. Riverpod over Provider because a payment screen needs to
+  # invalidate and refetch a quote from outside the widget tree, and because
+  # its providers are compile-time checked rather than resolved by type lookup.
+  flutter_riverpod: ^2.6.1
+
+  # HTTP. Dio for interceptors: the access-token refresh has to happen inside
+  # the client, transparently, or every call site ends up reimplementing it.
+  dio: ^5.7.0
+
+  # Money. The one dependency that is not negotiable — every amount from the
+  # API is a decimal string and must never touch a double.
+  decimal: ^3.0.2
+
+  # Routing with typed routes and deep-link support.
+  go_router: ^14.6.2
+
+  # Tokens live in the iOS Keychain / Android Keystore, never in
+  # SharedPreferences, which is plain text on a rooted device.
+  flutter_secure_storage: ^9.2.2
+
+  # Number and date formatting per locale.
+  intl: ^0.19.0
+
+  # Deposit address QR codes.
+  qr_flutter: ^4.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  # Fonts are intentionally not bundled yet.
+  #
+  # AppText names 'Inter' and 'JetBrainsMono'; with no matching family
+  # declared, Flutter falls back to the platform default — SF Pro on iOS,
+  # Roboto on Android. SF Pro is close to Inter by design, so the iOS build
+  # already looks right, and nothing breaks on the others.
+  #
+  # To bundle the real faces later: drop the .ttf files into assets/fonts/
+  # and restore the `fonts:` block. No other file needs to change, because
+  # every style already goes through AppText.

@@ -1,0 +1,1381 @@
+openapi: 3.1.0
+
+info:
+  title: CryptoCard API
+  version: 0.1.0
+  description: |
+    Crypto-backed debit card platform. Users hold USDC/USDT, spend in EUR/USD/GBP,
+    and the conversion happens at a price they approved before the payment ran.
+
+    ## Amounts are strings
+
+    Every monetary value crosses the wire as a **string**, never a JSON number.
+    A JSON number is parsed into a double by JavaScript and Dart, and
+    `105.42` does not survive that intact. Clients must parse amounts into a
+    decimal type.
+
+    ## Errors
+
+    Every failure returns the same shape with a stable `code`. Switch on the
+    code; the message is wording and may change.
+
+    ## Idempotency
+
+    `POST /v1/cards` and `POST /v1/payments` accept an `Idempotency-Key`
+    header. A repeat with the same key replays the stored response. The same
+    key with a *different* body is rejected with `409`.
+
+    ## Unknown paths
+
+    An unknown path under `/v1` answers `401` to an unauthenticated caller and
+    `404` to an authenticated one. The authentication middleware is mounted
+    across `/v1` and runs before route matching, so the API does not disclose
+    which routes exist to a caller who has not identified themselves.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://api.cryptocard.example
+    description: Production
+
+tags:
+  - name: System
+  - name: Auth
+  - name: Profile
+  - name: Wallets
+  - name: Cards
+  - name: Deposits
+  - name: Payments
+  - name: Transactions
+  - name: Webhooks
+  - name: Sandbox
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness
+      description: Does not touch the database or cache. Answers if the process is up.
+      security: []
+      responses:
+        "200":
+          description: Alive
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+
+  /ready:
+    get:
+      tags: [System]
+      summary: Readiness
+      description: Verifies PostgreSQL and Redis before reporting ready.
+      security: []
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+        "503":
+          description: A dependency is unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/assets:
+    get:
+      tags: [System]
+      summary: Supported assets and their deposit networks
+      security: []
+      responses:
+        "200":
+          description: Asset list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Asset" }
+
+  /v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      description: |
+        The account starts at `pending_verification` with KYC level 0. It can
+        hold a balance immediately but cannot be issued a card.
+
+        Sign in with Apple and Google are not offered: verifying a provider ID
+        token needs that provider's JWKS, key rotation handling and — for Apple
+        — an ES256-signed client secret, none of which can be exercised without
+        paid developer accounts. Rather than expose endpoints that always
+        answer "not configured", they are absent.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Account created and signed in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+
+  /v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in
+      description: |
+        Every failure path returns `invalid_credentials` and takes a comparable
+        amount of time, including for an address that does not exist. Answering
+        faster for an unknown account would turn this endpoint into an account
+        enumeration oracle.
+
+        Five consecutive failures lock the account for 15 minutes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Account locked or suspended
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate the session
+      description: |
+        Refresh tokens rotate: the presented token is revoked and a new pair
+        issued. Presenting a token that was already rotated means it was
+        captured — the whole session family is revoked and the user must sign
+        in again. That is the intended outcome, signalled by `token_reused`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200":
+          description: New token pair
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "401":
+          description: Token invalid, expired, or reused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: End the session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+                all_devices:
+                  type: boolean
+                  default: false
+                  description: Ends every session for the account.
+      responses:
+        "204": { description: Signed out }
+
+  /v1/me:
+    get:
+      tags: [Profile]
+      summary: The signed-in account
+      responses:
+        "200":
+          description: Account and profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/User" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    patch:
+      tags: [Profile]
+      summary: Update the profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateProfileRequest" }
+      responses:
+        "200":
+          description: Updated profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Profile" }
+
+  /v1/me/security-log:
+    get:
+      tags: [Profile]
+      summary: The account's own audit trail
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Audit entries, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditEntry" }
+
+  /v1/wallets:
+    get:
+      tags: [Wallets]
+      summary: Portfolio
+      description: |
+        Every holding, valued in the profile's display currency.
+
+        `partial` is `true` when at least one rate was unavailable, meaning
+        `total_value` understates the real holdings. Clients must say so rather
+        than present the total as final.
+      responses:
+        "200":
+          description: Portfolio
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Portfolio" }
+
+  /v1/wallets/{asset}:
+    get:
+      tags: [Wallets]
+      summary: One balance
+      parameters:
+        - name: asset
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/AssetCode" }
+      responses:
+        "200":
+          description: Balance
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Balance" }
+
+  /v1/cards:
+    get:
+      tags: [Cards]
+      summary: List cards
+      responses:
+        "200":
+          description: Cards, newest first, excluding closed ones
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Card" }
+    post:
+      tags: [Cards]
+      summary: Issue a card
+      description: |
+        Requires KYC level 1 or above and a verified account. A user may hold
+        at most 5 live cards.
+
+        Spend limits are set from the KYC tier at issuance.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                settlement_currency:
+                  $ref: "#/components/schemas/FiatCode"
+                is_virtual: { type: boolean, default: true }
+      responses:
+        "201":
+          description: Card issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Card" }
+        "403":
+          description: KYC required, email unverified, or account suspended
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Card limit reached, or idempotency key reused with a different body
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/cards/{id}:
+    get:
+      tags: [Cards]
+      summary: One card
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      responses:
+        "200":
+          description: Card
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Card" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Cards]
+      summary: Close the card permanently
+      description: Irreversible. A closed card is never reopened.
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      responses:
+        "204": { description: Closed }
+
+  /v1/cards/{id}/details:
+    post:
+      tags: [Cards]
+      summary: Reveal the full card number
+      description: |
+        Returns the PAN and CVV for a one-time display. The values are fetched
+        from the issuer on demand, are never stored and never logged, and the
+        client must discard them at `expires_at`.
+
+        Every reveal is written to the audit trail before the response is sent.
+        If that write fails, the reveal is refused rather than served without a
+        record.
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      responses:
+        "200":
+          description: Card secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/CardSecrets" }
+        "403":
+          description: Card is closed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/cards/{id}/freeze:
+    post:
+      tags: [Cards]
+      summary: Freeze the card
+      description: |
+        The issuer is updated first. If that call fails nothing changes
+        locally, so the app never tells a user their card is blocked while it
+        still authorises payments.
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      responses:
+        "200":
+          description: Frozen card
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Card" }
+
+  /v1/cards/{id}/unfreeze:
+    post:
+      tags: [Cards]
+      summary: Unfreeze the card
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      responses:
+        "200":
+          description: Active card
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Card" }
+
+  /v1/cards/{id}/limits:
+    patch:
+      tags: [Cards]
+      summary: Change spend limits
+      description: |
+        Limits may be lowered freely but cannot be raised above the ceiling
+        for the account's KYC tier. Omitted fields are left unchanged; sending
+        an empty value is not a way to clear a limit.
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                per_transaction: { $ref: "#/components/schemas/DecimalString" }
+                daily: { $ref: "#/components/schemas/DecimalString" }
+                monthly: { $ref: "#/components/schemas/DecimalString" }
+      responses:
+        "200":
+          description: Updated card
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Card" }
+        "400":
+          description: Above the KYC ceiling, or daily above monthly
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/cards/{id}/apple-pay:
+    post:
+      tags: [Cards]
+      summary: Start Apple Pay in-app provisioning
+      description: |
+        Returns the encrypted bundle PassKit expects.
+
+        Against the sandbox issuer the response shape is correct but the
+        contents are synthetic. Adding a card to a real Wallet requires an
+        entitlement Apple grants only to card issuers, so this cannot be made
+        genuinely functional before an issuer contract.
+      parameters: [{ $ref: "#/components/parameters/CardId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificates, nonce, nonce_signature]
+              properties:
+                certificates:
+                  type: array
+                  items: { type: string }
+                nonce: { type: string }
+                nonce_signature: { type: string }
+      responses:
+        "200":
+          description: Provisioning payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ApplePayProvisioning" }
+
+  /v1/deposits/address:
+    post:
+      tags: [Deposits]
+      summary: Get or create a receive address
+      description: |
+        Refuses an asset/network pair the chain does not carry. Sending USDC to
+        a Tron address destroys the funds, so the check is on the server and
+        not only in the app.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset, network]
+              properties:
+                asset: { $ref: "#/components/schemas/CryptoCode" }
+                network: { $ref: "#/components/schemas/Network" }
+      responses:
+        "200":
+          description: Deposit address
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/DepositAddress" }
+        "400":
+          description: The asset is not available on that network
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/deposits/addresses:
+    get:
+      tags: [Deposits]
+      summary: All assigned addresses
+      responses:
+        "200":
+          description: Addresses
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/DepositAddress" }
+
+  /v1/deposits:
+    get:
+      tags: [Deposits]
+      summary: Deposit history
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Deposits, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Deposit" }
+
+  /v1/payments/preview:
+    post:
+      tags: [Payments]
+      summary: Price a payment without issuing a quote
+      description: |
+        For the amount screen, where the figure updates as the user types.
+        Nothing is stored and the result is **not** executable — paying
+        requires a real quote from `POST /v1/quotes`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QuoteRequest" }
+      responses:
+        "200":
+          description: Candidate routes, cheapest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Route" }
+
+  /v1/quotes:
+    post:
+      tags: [Payments]
+      summary: Issue a binding, time-limited price
+      description: |
+        Smart routing picks the wallet that costs the user least, measured in
+        the target currency so holdings in different assets compare fairly.
+
+        The quote is what `POST /v1/payments` charges — the price is never
+        recomputed at execution. It expires after `FX_QUOTE_TTL` (30s by
+        default) and can be consumed exactly once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QuoteRequest" }
+      responses:
+        "200":
+          description: Quote with fee breakdown and alternatives
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Quote" }
+        "422":
+          description: Insufficient funds, or no wallet can fund the payment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/payments:
+    post:
+      tags: [Payments]
+      summary: Execute a quote
+      description: |
+        Consumes the quote, moves the money and records the transaction — all
+        in one database transaction. The amount charged comes entirely from the
+        stored quote.
+
+        Whatever the market did between the user seeing the number and pressing
+        pay, they are charged what they approved. If the quote expired they are
+        asked to confirm a new one.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quote_id]
+              properties:
+                quote_id: { type: string, format: uuid }
+                card_id:
+                  type: string
+                  format: uuid
+                  description: Omit for a plain conversion.
+                merchant_name: { type: string, maxLength: 200 }
+                merchant_category:
+                  type: string
+                  pattern: "^[0-9]{4}$"
+                  description: ISO 18245 merchant category code.
+                merchant_country: { type: string, pattern: "^[A-Z]{2}$" }
+                merchant_city: { type: string, maxLength: 100 }
+      responses:
+        "200":
+          description: Settled transaction
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Transaction" }
+        "403":
+          description: Card frozen or closed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "410":
+          description: The quote expired
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: The quote was already used
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: Insufficient funds or a card limit was exceeded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/transactions:
+    get:
+      tags: [Transactions]
+      summary: History
+      parameters:
+        - name: type
+          in: query
+          schema: { type: string }
+          description: Comma-separated transaction types.
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: card_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: search
+          in: query
+          schema: { type: string }
+          description: Matches the merchant name, case-insensitively.
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: A page of transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Transaction" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+
+  /v1/transactions/{id}:
+    get:
+      tags: [Transactions]
+      summary: One transaction with its fee breakdown
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Transaction
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Transaction" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/transactions/{id}/ledger:
+    get:
+      tags: [Transactions]
+      summary: The double-entry postings behind a transaction
+      description: |
+        Exposed so a user can see exactly how the money moved, and so support
+        can answer "where did my money go" with the actual record rather than a
+        reconstruction.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ledger entries. Debits and credits net to zero per asset.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/LedgerEntry" }
+
+  /v1/transactions/stats:
+    get:
+      tags: [Transactions]
+      summary: Spending summary
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Summary over the window
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Stats" }
+
+  /v1/webhooks/custody:
+    post:
+      tags: [Webhooks]
+      summary: Deposit notifications from the custodian
+      description: |
+        Not authenticated by a bearer token. The handler verifies an HMAC-SHA256
+        signature over the raw body before reading it — an unsigned webhook
+        could otherwise credit an arbitrary balance.
+
+        Delivery is at-least-once. Events are persisted and acknowledged
+        immediately, then processed asynchronously with exponential backoff. A
+        duplicate is answered `200` so the provider stops retrying.
+      security: []
+      parameters:
+        - name: X-Signature
+          in: header
+          required: true
+          schema: { type: string }
+          description: "`sha256=<hex>` over the raw request body."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: Accepted or already seen }
+        "401":
+          description: Signature did not verify
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /v1/sandbox/deposits:
+    post:
+      tags: [Sandbox]
+      summary: Simulate an inbound transfer
+      description: |
+        Development only. Mounted solely when `CUSTODY_PROVIDER=mock`, and the
+        configuration validator refuses `mock` outside development.
+
+        Exists so the deposit and confirmation flow can be exercised without
+        moving anything on a chain.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset, network, amount]
+              properties:
+                asset: { $ref: "#/components/schemas/CryptoCode" }
+                network: { $ref: "#/components/schemas/Network" }
+                amount: { $ref: "#/components/schemas/DecimalString" }
+                confirmed:
+                  type: boolean
+                  default: false
+                  description: Credits immediately instead of accruing confirmations.
+      responses:
+        "201":
+          description: Simulated deposit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Deposit" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        The access token from `/v1/auth/login`. Valid for 15 minutes; use
+        `/v1/auth/refresh` to rotate.
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    CardId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema: { type: string, maxLength: 255 }
+      description: |
+        A repeat with the same key replays the stored response. The same key
+        with a different body is rejected with `409`.
+
+  responses:
+    Unauthorized:
+      description: Authentication required or failed
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: |
+        No such resource. Also returned when a resource exists but belongs to
+        another account — the response deliberately does not confirm that the
+        id is real.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Conflicts with current state
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ValidationFailed:
+      description: One or more fields are invalid
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    DecimalString:
+      type: string
+      pattern: "^-?[0-9]+(\\.[0-9]+)?$"
+      description: |
+        An exact decimal, as a string. Never parse into a float or double.
+      examples: ["109.359159", "100.00"]
+
+    AssetCode:
+      type: string
+      enum: [USDC, USDT, EUR, USD, GBP]
+
+    CryptoCode:
+      type: string
+      enum: [USDC, USDT]
+
+    FiatCode:
+      type: string
+      enum: [EUR, USD, GBP]
+
+    Network:
+      type: string
+      enum: [ethereum, polygon, arbitrum, base, tron, solana]
+
+    Money:
+      type: object
+      required: [amount, asset, decimals]
+      properties:
+        amount: { $ref: "#/components/schemas/DecimalString" }
+        asset: { $ref: "#/components/schemas/AssetCode" }
+        decimals:
+          type: integer
+          description: 6 for USDC/USDT, 2 for fiat.
+        formatted:
+          type: string
+          description: Ready to display.
+          examples: ["109.359159 USDC"]
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable and machine-readable. Switch on this.
+              examples: [insufficient_funds, quote_expired, card_frozen]
+            message:
+              type: string
+              description: Safe to show a user as-is.
+            violations:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  rule: { type: string }
+                  message: { type: string }
+            request_id:
+              type: string
+              description: Appears in the server logs; quote it to support.
+
+    PageMeta:
+      type: object
+      properties:
+        total: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
+        has_more: { type: boolean }
+        request_id: { type: string }
+
+    HealthResponse:
+      type: object
+      properties:
+        status: { type: string, examples: [ok] }
+        version: { type: string }
+        commit: { type: string }
+        uptime_seconds: { type: integer }
+        dependencies:
+          type: object
+          additionalProperties: { type: string }
+
+    Asset:
+      type: object
+      properties:
+        code: { $ref: "#/components/schemas/AssetCode" }
+        name: { type: string }
+        kind: { type: string, enum: [crypto, fiat] }
+        decimals: { type: integer }
+        networks:
+          type: array
+          items:
+            type: object
+            properties:
+              network: { $ref: "#/components/schemas/Network" }
+              name: { type: string }
+              min_confirmations: { type: integer }
+
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password:
+          type: string
+          minLength: 12
+          description: At least 12 characters, with mixed character classes.
+        first_name: { type: string, maxLength: 100 }
+        last_name: { type: string, maxLength: 100 }
+        country: { type: string, pattern: "^[A-Z]{2}$" }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+
+    UpdateProfileRequest:
+      type: object
+      properties:
+        first_name: { type: string, maxLength: 100 }
+        last_name: { type: string, maxLength: 100 }
+        country_code: { type: string, pattern: "^[A-Z]{2}$" }
+        display_currency: { $ref: "#/components/schemas/FiatCode" }
+        locale: { type: string, maxLength: 10 }
+
+    AuthResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            user: { $ref: "#/components/schemas/User" }
+            tokens: { $ref: "#/components/schemas/Tokens" }
+
+    Tokens:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token:
+          type: string
+          description: |
+            Opaque and random, not a JWT — it has to be revocable, and a
+            self-contained token cannot be taken back once issued.
+        token_type: { type: string, examples: [Bearer] }
+        access_expires_at: { type: string, format: date-time }
+        refresh_expires_at: { type: string, format: date-time }
+        expires_in:
+          type: integer
+          description: Seconds until the access token expires.
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        status:
+          type: string
+          enum: [pending_verification, active, suspended, closed]
+        kyc_level: { type: integer, minimum: 0, maximum: 3 }
+        email_verified: { type: boolean }
+        can_spend: { type: boolean }
+        created_at: { type: string, format: date-time }
+        profile: { $ref: "#/components/schemas/Profile" }
+
+    Profile:
+      type: object
+      properties:
+        first_name: { type: [string, "null"] }
+        last_name: { type: [string, "null"] }
+        full_name: { type: string }
+        country_code: { type: [string, "null"] }
+        avatar_url: { type: [string, "null"] }
+        display_currency: { $ref: "#/components/schemas/FiatCode" }
+        locale: { type: string }
+
+    AuditEntry:
+      type: object
+      properties:
+        action:
+          type: string
+          examples: [auth.login.succeeded, card.details.viewed]
+        entity_type: { type: [string, "null"] }
+        entity_id: { type: [string, "null"] }
+        ip_address: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+
+    Balance:
+      type: object
+      properties:
+        wallet_id: { type: string, format: uuid }
+        asset: { $ref: "#/components/schemas/AssetCode" }
+        asset_name: { type: string }
+        is_crypto: { type: boolean }
+        total: { $ref: "#/components/schemas/Money" }
+        available:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Total less anything reserved by a pending authorisation.
+        locked: { $ref: "#/components/schemas/Money" }
+        value_in_display:
+          oneOf:
+            - { $ref: "#/components/schemas/Money" }
+            - { type: "null" }
+          description: Null when no rate was available.
+        rate: { type: [string, "null"] }
+
+    Portfolio:
+      type: object
+      properties:
+        display_currency: { $ref: "#/components/schemas/FiatCode" }
+        total_value: { $ref: "#/components/schemas/Money" }
+        balances:
+          type: array
+          items: { $ref: "#/components/schemas/Balance" }
+        partial:
+          type: boolean
+          description: |
+            True when a rate was missing, so `total_value` understates the real
+            holdings. Clients must say so rather than present it as final.
+
+    Card:
+      type: object
+      description: |
+        Never carries a PAN or CVV. Those come from `/v1/cards/{id}/details`,
+        pass straight through from the issuer, and are never stored.
+      properties:
+        id: { type: string, format: uuid }
+        masked_number: { type: string, examples: ["•••• •••• •••• 4242"] }
+        last_four: { type: string, pattern: "^[0-9]{4}$" }
+        brand: { type: string, enum: [visa, mastercard] }
+        expiry: { type: string, examples: ["12/29"] }
+        cardholder_name: { type: string }
+        settlement_currency: { $ref: "#/components/schemas/FiatCode" }
+        is_virtual: { type: boolean }
+        status:
+          type: string
+          enum: [pending, active, frozen, terminated]
+        is_frozen: { type: boolean }
+        apple_pay_added: { type: boolean }
+        limits: { $ref: "#/components/schemas/CardLimits" }
+        created_at: { type: string, format: date-time }
+
+    CardLimits:
+      type: object
+      properties:
+        per_transaction:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+        daily:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+        monthly:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+        spent_today:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+        spent_this_month:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]
+
+    CardSecrets:
+      type: object
+      description: Never store, cache or log these.
+      properties:
+        pan: { type: string }
+        cvv: { type: string }
+        expiry: { type: string }
+        cardholder_name: { type: string }
+        expires_at:
+          type: string
+          format: date-time
+          description: When the client must stop showing these.
+
+    ApplePayProvisioning:
+      type: object
+      properties:
+        encrypted_pass_data: { type: string }
+        activation_data: { type: string }
+        ephemeral_public_key: { type: string }
+        wrapped_key: { type: string }
+
+    DepositAddress:
+      type: object
+      properties:
+        asset: { $ref: "#/components/schemas/CryptoCode" }
+        network: { $ref: "#/components/schemas/Network" }
+        network_name: { type: string }
+        address: { type: string }
+        address_tag: { type: [string, "null"] }
+        min_confirmations: { type: integer }
+        warning:
+          type: string
+          description: |
+            Render this prominently, not as fine print. Sending the wrong asset
+            or the wrong chain destroys the funds.
+
+    Deposit:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        asset: { $ref: "#/components/schemas/CryptoCode" }
+        network: { $ref: "#/components/schemas/Network" }
+        network_name: { type: string }
+        amount: { $ref: "#/components/schemas/Money" }
+        tx_hash: { type: string }
+        status:
+          type: string
+          enum: [detected, confirming, credited, failed, orphaned]
+        confirmations: { type: integer }
+        required_confirmations: { type: integer }
+        confirmations_remaining: { type: integer }
+        progress: { type: number, minimum: 0, maximum: 1 }
+        credited_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+
+    QuoteRequest:
+      type: object
+      required: [target_amount, target_asset]
+      properties:
+        target_amount:
+          allOf: [{ $ref: "#/components/schemas/DecimalString" }]
+          description: What must reach the counterparty, exactly.
+        target_asset: { $ref: "#/components/schemas/AssetCode" }
+        kind:
+          type: string
+          enum: [payment, conversion, withdrawal]
+          default: payment
+        preferred_asset:
+          allOf: [{ $ref: "#/components/schemas/AssetCode" }]
+          description: Pins the funding wallet. Omit to let routing choose.
+        network: { $ref: "#/components/schemas/Network" }
+
+    FeeLine:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [spread, network, fx, issuance, atm, foreign_exchange]
+        amount: { $ref: "#/components/schemas/Money" }
+        rate_bps: { type: integer }
+        rate_percent: { type: string, examples: ["0.75"] }
+        description: { type: string }
+
+    Route:
+      type: object
+      properties:
+        wallet_id: { type: string, format: uuid }
+        source_asset: { $ref: "#/components/schemas/AssetCode" }
+        source_amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: The total leaving the wallet, fees included.
+        target_amount: { $ref: "#/components/schemas/Money" }
+        rate: { $ref: "#/components/schemas/DecimalString" }
+        rate_display: { type: string, examples: ["1 USDC = 0.92 EUR"] }
+        fees:
+          type: array
+          items: { $ref: "#/components/schemas/FeeLine" }
+        fee_total: { $ref: "#/components/schemas/Money" }
+        sufficient:
+          type: boolean
+          description: |
+            False routes are still returned so the app can explain why a
+            balance was skipped rather than silently hiding it.
+        available: { $ref: "#/components/schemas/Money" }
+
+    Quote:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [payment, conversion, withdrawal] }
+        source_amount: { $ref: "#/components/schemas/Money" }
+        target_amount: { $ref: "#/components/schemas/Money" }
+        rate: { $ref: "#/components/schemas/DecimalString" }
+        rate_display: { type: string }
+        fee_total: { $ref: "#/components/schemas/Money" }
+        fees:
+          type: array
+          items: { $ref: "#/components/schemas/FeeLine" }
+        expires_at: { type: string, format: date-time }
+        seconds_remaining:
+          type: integer
+          description: |
+            Advisory. Clients should recompute from `expires_at` against their
+            own clock, because the response spent time in flight.
+        selected: { $ref: "#/components/schemas/Route" }
+        alternatives:
+          type: array
+          items: { $ref: "#/components/schemas/Route" }
+
+    Transaction:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type:
+          type: string
+          enum:
+            [deposit, card_payment, card_refund, conversion, withdrawal, fee,
+             reversal, adjustment]
+        status:
+          type: string
+          enum: [pending, authorized, settled, declined, reversed, failed]
+        direction: { type: string, enum: [in, out] }
+        source_amount: { $ref: "#/components/schemas/Money" }
+        target_amount: { $ref: "#/components/schemas/Money" }
+        rate: { $ref: "#/components/schemas/DecimalString" }
+        fee_total: { $ref: "#/components/schemas/Money" }
+        fees:
+          type: array
+          items: { $ref: "#/components/schemas/FeeLine" }
+        merchant:
+          type: [object, "null"]
+          properties:
+            name: { type: string }
+            category_code: { type: [string, "null"] }
+            country: { type: [string, "null"] }
+            city: { type: [string, "null"] }
+        card_id: { type: [string, "null"], format: uuid }
+        authorized_at: { type: [string, "null"], format: date-time }
+        settled_at: { type: [string, "null"], format: date-time }
+        decline_reason: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+
+    LedgerEntry:
+      type: object
+      properties:
+        entry_group_id:
+          type: string
+          format: uuid
+          description: Both legs of one movement share this and net to zero.
+        wallet_id: { type: string, format: uuid }
+        direction: { type: string, enum: [debit, credit] }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Always positive; `direction` carries the sign.
+        balance_after: { $ref: "#/components/schemas/Money" }
+        reason: { type: string, examples: [deposit, card_settlement, fee_spread] }
+        created_at: { type: string, format: date-time }
+
+    Stats:
+      type: object
+      properties:
+        currency: { $ref: "#/components/schemas/FiatCode" }
+        total_spent: { $ref: "#/components/schemas/Money" }
+        total_fees: { $ref: "#/components/schemas/Money" }
+        count: { type: integer }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        by_category:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/Money" }
+        largest_spend:
+          oneOf: [{ $ref: "#/components/schemas/Money" }, { type: "null" }]

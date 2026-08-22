@@ -1,0 +1,23 @@
+# Normalise line endings.
+#
+# The repository is written from Windows but the Dockerfile, the Makefile and
+# the migration files are consumed inside Linux containers, where a CRLF in a
+# shell line is a syntax error. Storing everything with LF and letting Git
+# convert on checkout keeps both sides working.
+* text=auto eol=lf
+
+# Never touched: converting these corrupts them.
+*.png binary
+*.jpg binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.jar binary
+*.keystore binary
+
+# Generated. Collapsed in diffs and excluded from language statistics so the
+# repository is reported as Go and Dart rather than as its lockfiles.
+pubspec.lock linguist-generated=true
+go.sum        linguist-generated=true

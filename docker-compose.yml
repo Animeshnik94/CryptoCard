@@ -1,0 +1,99 @@
+name: cryptocard
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cryptocard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cryptocard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cryptocard_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-cryptocard}
+      # Deterministic collation so ORDER BY behaves identically across machines.
+      POSTGRES_INITDB_ARGS: "--locale-provider=icu --icu-locale=en-US --encoding=UTF8"
+    ports:
+      # Host port defaults to 5433, not 5432: a natively installed PostgreSQL
+      # very often already owns 5432, and the collision is silent — the client
+      # connects to the wrong server and fails authentication with a confusing
+      # error. The container still listens on 5432 inside the network.
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cryptocard} -d ${POSTGRES_DB:-cryptocard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [cryptocard]
+
+  redis:
+    image: redis:7-alpine
+    container_name: cryptocard-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [cryptocard]
+
+  migrate:
+    image: migrate/migrate:v4.18.1
+    container_name: cryptocard-migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend/migrations:/migrations:ro
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://${POSTGRES_USER:-cryptocard}:${POSTGRES_PASSWORD:-cryptocard_dev_password}@postgres:5432/${POSTGRES_DB:-cryptocard}?sslmode=disable"
+      - "up"
+    restart: on-failure
+    networks: [cryptocard]
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: cryptocard-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - ./backend/.env
+    environment:
+      # Inside the compose network the services are reached by name on their
+      # native ports. These override whatever .env holds for running the binary
+      # directly on the host, where the published ports differ.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_ADDR: redis:6379
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "/app/api", "-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [cryptocard]
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  cryptocard:
+    driver: bridge

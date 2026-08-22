@@ -1,0 +1,84 @@
+# ---------------------------------------------------------------------------
+# Secrets — first, because everything else here is only about repository size
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# ---------------------------------------------------------------------------
+# Go
+# ---------------------------------------------------------------------------
+backend/bin/
+backend/tmp/
+*.exe
+*.test
+*.out
+coverage
+coverage.*
+vendor/
+
+# ---------------------------------------------------------------------------
+# Dart / Flutter
+# ---------------------------------------------------------------------------
+**/build/
+**/.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+*.iml
+*.ipr
+*.iws
+
+# Generated per machine; the checked-in pubspec.lock is the source of truth.
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+
+# ---------------------------------------------------------------------------
+# Android
+# ---------------------------------------------------------------------------
+**/android/.gradle/
+**/android/captures/
+**/android/local.properties
+**/android/key.properties
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+**/android/.cxx/
+
+# ---------------------------------------------------------------------------
+# iOS / macOS
+# ---------------------------------------------------------------------------
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/Flutter.framework
+**/ios/Flutter/Flutter.podspec
+**/ios/Flutter/App.framework
+**/ios/Flutter/flutter_export_environment.sh
+**/ios/Flutter/ephemeral/
+**/ios/Runner/GeneratedPluginRegistrant.*
+**/xcuserdata/
+**/*.xcuserstate
+**/DerivedData/
+
+# ---------------------------------------------------------------------------
+# Web build output
+# ---------------------------------------------------------------------------
+mobile/web/version.json
+
+# ---------------------------------------------------------------------------
+# OS and editors
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
